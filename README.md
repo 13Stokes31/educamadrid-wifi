@@ -21,9 +21,12 @@ app escribes usuario y contraseña, pulsas un botón y listo.
    - `connection.permissions=user:<tu usuario de Linux>`: el perfil es **tuyo**; otras cuentas
      del mismo ordenador no pueden usarlo para conectarse con tus credenciales.
 3. El perfil nuevo se crea **solo en memoria** y se activa. Espera hasta ~30 s:
-   - **Si conecta**, lo guarda en disco y borra los perfiles `WEDU_PROF` antiguos.
-   - **Si falla**, descarta el perfil nuevo y deja intactos los que ya tuvieras. Muestra el motivo
-     que da NetworkManager (contraseña rechazada, red no encontrada, sin IP…).
+   - **Si conecta**, lo guarda en disco y retira los perfiles anteriores de la app que tengan el
+     SSID `WEDU_PROF` y sean privados del mismo usuario. Se conservan los perfiles compartidos,
+     los creados a mano y los de versiones antiguas que todavía carecen de la marca de la app.
+   - **Si falla**, intenta descartar el perfil temporal y avisa si no puede hacerlo. Los perfiles
+     anteriores se conservan. El mensaje distingue entre credenciales ausentes, problemas de
+     autenticación Wi-Fi, red no encontrada y fallos de configuración IP, según NetworkManager.
 4. Si al abrirla el equipo ya tiene `WEDU_PROF` configurado, lo avisa: solo hace falta volver a
    conectar si has cambiado la contraseña.
 5. Tras conectar, vacía el campo de contraseña. Desde entonces el equipo se conecta solo a

@@ -25,6 +25,10 @@ comprobarlo.
       Comprobado en KDE Plasma: el escritorio no abre su propio diálogo pidiendo la contraseña.
 - [x] **Perfil privado:** en el mismo equipo, desde otra cuenta de Linux, `WEDU_PROF` no aparece
       como utilizable (o no conecta).
+- [ ] **Sustitución de perfiles:** en el equipo de pruebas, conservar un perfil de `WEDU_PROF`
+      creado a mano y uno compartido. Conectar dos veces con la app. Tras el segundo intento se
+      conserva el perfil nuevo y han desaparecido solo los perfiles anteriores privados de la
+      app. Los perfiles manual y compartido siguen disponibles en `nmcli connection show`.
 - [x] **Capturar el certificado del servidor** para el punto de seguridad del ROADMAP:
       `journalctl -b -u wpa_supplicant | grep EAP-PEER-CERT` y pegar sujeto, emisor y huella en
       ROADMAP.md.

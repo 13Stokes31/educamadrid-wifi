@@ -11,6 +11,10 @@ const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const SETTINGS_CONN: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const SSID: &str = "WEDU_PROF";
 const DOMINIO: &str = "@educa.madrid.org";
+const MARCA_PERFIL: &str = "io.github.stokes.educamadridwifi.managed";
+const VERSION_MARCA: &str = "1";
+
+type AjustesPerfil = HashMap<String, HashMap<String, OwnedValue>>;
 
 // Estados y motivos de NetworkManager (nm-dbus-interface.h).
 const DEVICE_TYPE_WIFI: u32 = 2;
@@ -32,8 +36,8 @@ fn main() -> Result<(), eframe::Error> {
 
     // ¿Ya hay un WEDU_PROF usable por este usuario? (consulta rápida a NetworkManager)
     let perfil_previo = Connection::system()
-        .map(|c| !perfiles_wedu(&c).is_empty())
-        .unwrap_or(false);
+        .and_then(|conn| perfiles_wedu(&conn, None))
+        .is_ok_and(|perfiles| !perfiles.is_empty());
 
     eframe::run_native(
         "educamadrid-wifi",
@@ -171,9 +175,8 @@ impl eframe::App for WeduApp {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.label(
                                 egui::RichText::new(
-                                    "Este equipo ya tiene WEDU_PROF configurado y se conecta solo. \
-                                     Vuelve a conectar aquí solo si has cambiado la contraseña: \
-                                     el perfil actual se sustituirá si la nueva funciona.",
+                                    "Ya hay un perfil Wi-Fi para WEDU_PROF. \
+                                     Vuelve a conectar aquí si necesitas actualizar tus credenciales.",
                                 )
                                 .size(15.0),
                             );
@@ -340,6 +343,14 @@ fn perfil<'a>(
     s_con.insert("permissions", Value::from(vec![format!("user:{login}")]));
     p.insert("connection", s_con);
 
+    p.insert(
+        "user",
+        HashMap::from([(
+            "data",
+            Value::from(HashMap::from([(MARCA_PERFIL, VERSION_MARCA)])),
+        )]),
+    );
+
     let mut s_wifi = HashMap::new();
     s_wifi.insert("ssid", Value::from(SSID.as_bytes().to_vec())); // ssid es 'ay' (bytes)
     s_wifi.insert("mode", Value::from("infrastructure"));
@@ -385,6 +396,10 @@ fn connect_to_wedu(usuario: &str, contrasena: &str) -> Result<String, String> {
             "❌ El nombre de tu usuario local no es válido para NetworkManager.".to_string(),
         );
     }
+
+    // Solo se retiran perfiles persistentes que ya existían al empezar el intento.
+    let anteriores = perfiles_wedu(&conn, Some(&login));
+
     let raiz = ObjectPath::try_from("/").unwrap();
     let mut opciones: HashMap<&str, Value> = HashMap::new();
     opciones.insert("persist", Value::from("memory"));
@@ -409,7 +424,9 @@ fn connect_to_wedu(usuario: &str, contrasena: &str) -> Result<String, String> {
 
     if let Err(msg) = esperar_activacion(&conn, &activa, &dev) {
         // Borrar el perfil en memoria también cancela un intento que siga en curso.
-        borrar(&conn, &nuevo);
+        if borrar(&conn, &nuevo).is_err() {
+            return Err(format!("{msg} No se pudo retirar el perfil temporal."));
+        }
         return Err(msg);
     }
 
@@ -430,12 +447,37 @@ fn connect_to_wedu(usuario: &str, contrasena: &str) -> Result<String, String> {
             "⚠️ Conectado, pero no se pudo guardar el perfil (habrá que repetirlo la próxima vez): {e}"
         ));
     }
-    for viejo in perfiles_wedu(&conn) {
-        if viejo != nuevo {
-            borrar(&conn, &viejo);
-        }
+    let Ok(anteriores) = anteriores else {
+        return Ok(
+            "⚠️ Conectado y guardado. No se pudieron consultar los perfiles anteriores.".into(),
+        );
+    };
+    if retirar_perfiles_anteriores(&conn, &anteriores, &nuevo, &login).is_err() {
+        return Ok("⚠️ Conectado y guardado. No se pudieron retirar todos los perfiles anteriores de la aplicación.".into());
     }
     Ok("✅ ¡Conectado con éxito! El perfil queda guardado.".to_string())
+}
+
+fn retirar_perfiles_anteriores(
+    conn: &Connection,
+    anteriores: &[OwnedObjectPath],
+    nuevo: &OwnedObjectPath,
+    login: &str,
+) -> Result<(), zbus::Error> {
+    if anteriores.is_empty() {
+        return Ok(());
+    }
+
+    let mut resultado = Ok(());
+    for ruta in perfiles_wedu(conn, Some(login))? {
+        if &ruta != nuevo
+            && anteriores.contains(&ruta)
+            && let Err(error) = borrar(conn, &ruta)
+        {
+            resultado = Err(error);
+        }
+    }
+    resultado
 }
 
 // Lee una propiedad D-Bus de un objeto de NetworkManager.
@@ -453,49 +495,94 @@ fn propiedad(conn: &Connection, path: &str, iface: &str, nombre: &str) -> Option
     .ok()
 }
 
-// Rutas de los perfiles guardados cuyo nombre (id) es WEDU_PROF.
-fn perfiles_wedu(conn: &Connection) -> Vec<OwnedObjectPath> {
-    let Ok(reply) = conn.call_method(
+// El aviso de inicio admite cualquier perfil para el SSID. Para limpiarlos
+// se pide, además, que sean perfiles guardados por la app para el usuario.
+fn perfiles_wedu(
+    conn: &Connection,
+    solo_de_usuario: Option<&str>,
+) -> Result<Vec<OwnedObjectPath>, zbus::Error> {
+    let reply = conn.call_method(
         Some(NM),
         "/org/freedesktop/NetworkManager/Settings",
         Some("org.freedesktop.NetworkManager.Settings"),
         "ListConnections",
         &(),
-    ) else {
-        return Vec::new();
-    };
-    let paths: Vec<OwnedObjectPath> = reply.body().deserialize().unwrap_or_default();
-    paths
+    )?;
+    let paths: Vec<OwnedObjectPath> = reply.body().deserialize()?;
+    Ok(paths
         .into_iter()
-        .filter(|p| {
-            let Ok(s) = conn.call_method(
-                Some(NM),
-                p.as_str(),
-                Some(SETTINGS_CONN),
-                "GetSettings",
-                &(),
-            ) else {
-                return false;
+        .filter_map(|ruta| {
+            let ajustes: AjustesPerfil = conn
+                .call_method(
+                    Some(NM),
+                    ruta.as_str(),
+                    Some(SETTINGS_CONN),
+                    "GetSettings",
+                    &(),
+                )
+                .ok()?
+                .body()
+                .deserialize()
+                .ok()?;
+            let coincide = match solo_de_usuario {
+                None => es_perfil_wedu(&ajustes),
+                Some(login) => {
+                    es_perfil_de_la_app(&ajustes, login)
+                        && propiedad(conn, ruta.as_str(), SETTINGS_CONN, "Unsaved")
+                            .and_then(|valor| bool::try_from(valor).ok())
+                            == Some(false)
+                }
             };
-            let ajustes: HashMap<String, HashMap<String, OwnedValue>> =
-                s.body().deserialize().unwrap_or_default();
-            let id = ajustes
-                .get("connection")
-                .and_then(|c| c.get("id"))
-                .and_then(|v| String::try_from(v.try_clone().ok()?).ok());
-            id.as_deref() == Some(SSID)
+            coincide.then_some(ruta)
         })
-        .collect()
+        .collect())
 }
 
-fn borrar(conn: &Connection, perfil: &OwnedObjectPath) {
-    let _ = conn.call_method(
+fn es_perfil_wedu(ajustes: &AjustesPerfil) -> bool {
+    let tipo = ajustes
+        .get("connection")
+        .and_then(|conexion| conexion.get("type"))
+        .and_then(|valor| <&str>::try_from(valor).ok());
+    let ssid = ajustes
+        .get("802-11-wireless")
+        .and_then(|wifi| wifi.get("ssid"))
+        .and_then(|valor| Vec::<u8>::try_from(valor.try_clone().ok()?).ok());
+    tipo == Some("802-11-wireless") && ssid.as_deref() == Some(SSID.as_bytes())
+}
+
+fn es_perfil_de_la_app(ajustes: &AjustesPerfil, login: &str) -> bool {
+    if !es_perfil_wedu(ajustes) {
+        return false;
+    }
+    let permisos = ajustes
+        .get("connection")
+        .and_then(|conexion| conexion.get("permissions"))
+        .and_then(|valor| Vec::<String>::try_from(valor.try_clone().ok()?).ok());
+    let usuario = format!("user:{login}");
+    let privado = permisos.as_deref().is_some_and(|permisos| {
+        matches!(permisos, [permiso] if permiso.strip_suffix(':').unwrap_or(permiso) == usuario)
+    });
+    let datos = ajustes
+        .get("user")
+        .and_then(|user| user.get("data"))
+        .and_then(|valor| HashMap::<String, String>::try_from(valor.try_clone().ok()?).ok());
+    privado
+        && datos
+            .as_ref()
+            .and_then(|datos| datos.get(MARCA_PERFIL))
+            .map(String::as_str)
+            == Some(VERSION_MARCA)
+}
+
+fn borrar(conn: &Connection, perfil: &OwnedObjectPath) -> Result<(), zbus::Error> {
+    conn.call_method(
         Some(NM),
         perfil.as_str(),
         Some(SETTINGS_CONN),
         "Delete",
         &(),
-    );
+    )?;
+    Ok(())
 }
 
 // Tarjeta Wi-Fi utilizable: la primera que NetworkManager gestiona y no está
@@ -529,10 +616,14 @@ fn wifi_device(conn: &Connection) -> Result<OwnedObjectPath, String> {
 // Traduce el motivo de fallo del dispositivo (NMDeviceStateReason) a algo legible.
 fn explicar_motivo(motivo: u32) -> String {
     match motivo {
-        7 | 8 | 10 => "❌ La red rechazó el usuario o la contraseña.".to_string(),
-        11 => "❌ El servidor no respondió a tiempo (señal débil o red saturada).".to_string(),
+        5 => "❌ NetworkManager no pudo obtener una dirección IP.".to_string(),
+        7 => "❌ NetworkManager no recibió las credenciales necesarias.".to_string(),
+        8 => "❌ Se interrumpió la autenticación Wi-Fi.".to_string(),
+        9 => "❌ No se pudo configurar la autenticación Wi-Fi.".to_string(),
+        10 => "❌ Falló la autenticación Wi-Fi.".to_string(),
+        11 => "❌ Se agotó el tiempo de autenticación Wi-Fi.".to_string(),
+        15..=17 => "❌ El cliente DHCP falló al obtener una dirección IP.".to_string(),
         53 => format!("❌ No se encuentra la red {SSID}. ¿Estás en el centro?"),
-        5 | 17 => "❌ Usuario aceptado, pero la red no dio dirección IP (DHCP).".to_string(),
         n => format!("❌ No se pudo conectar (motivo {n} de NetworkManager)."),
     }
 }
@@ -576,9 +667,7 @@ fn esperar_activacion(
         }
         return Err(match motivo {
             Some(m) => explicar_motivo(m),
-            None => {
-                "❌ No se pudo conectar (usuario/contraseña o red fuera de alcance).".to_string()
-            }
+            None => format!("❌ No se pudo conectar a {SSID}. NetworkManager no indicó la causa."),
         });
     }
     Err(format!(
@@ -624,5 +713,74 @@ mod tests {
             p["connection"]["permissions"],
             Value::from(vec!["user:ana".to_string()])
         );
+    }
+
+    fn ajustes_de_prueba() -> AjustesPerfil {
+        perfil("ana.lopez", "secreta", "ana")
+            .into_iter()
+            .map(|(seccion, campos)| {
+                let campos = campos
+                    .into_iter()
+                    .map(|(clave, valor)| (clave.to_string(), OwnedValue::try_from(valor).unwrap()))
+                    .collect();
+                (seccion.to_string(), campos)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn el_ssid_real_determina_si_el_perfil_es_wedu() {
+        let mut ajustes = ajustes_de_prueba();
+        ajustes.get_mut("connection").unwrap().insert(
+            "id".into(),
+            OwnedValue::try_from(Value::from("Perfil renombrado")).unwrap(),
+        );
+        assert!(es_perfil_de_la_app(&ajustes, "ana"));
+
+        ajustes.get_mut("connection").unwrap().insert(
+            "id".into(),
+            OwnedValue::try_from(Value::from(SSID)).unwrap(),
+        );
+        ajustes.get_mut("802-11-wireless").unwrap().insert(
+            "ssid".into(),
+            OwnedValue::try_from(Value::from(b"otra-red".to_vec())).unwrap(),
+        );
+        assert!(!es_perfil_wedu(&ajustes));
+        assert!(!es_perfil_de_la_app(&ajustes, "ana"));
+    }
+
+    #[test]
+    fn se_conservan_los_perfiles_compartidos_ajenos_o_sin_marca() {
+        let mut ajustes = ajustes_de_prueba();
+        assert!(es_perfil_de_la_app(&ajustes, "ana"));
+        assert!(!es_perfil_de_la_app(&ajustes, "luis"));
+
+        for permisos in [vec![], vec!["user:ana:", "user:luis:"]] {
+            ajustes.get_mut("connection").unwrap().insert(
+                "permissions".into(),
+                OwnedValue::try_from(Value::from(permisos)).unwrap(),
+            );
+            assert!(es_perfil_wedu(&ajustes));
+            assert!(!es_perfil_de_la_app(&ajustes, "ana"));
+        }
+
+        ajustes.get_mut("connection").unwrap().insert(
+            "permissions".into(),
+            OwnedValue::try_from(Value::from(vec!["user:ana:"])).unwrap(),
+        );
+        assert!(es_perfil_de_la_app(&ajustes, "ana"));
+        ajustes.remove("user");
+        assert!(es_perfil_wedu(&ajustes));
+        assert!(!es_perfil_de_la_app(&ajustes, "ana"));
+    }
+
+    #[test]
+    fn los_mensajes_distinguen_credenciales_autenticacion_y_dhcp() {
+        assert!(explicar_motivo(7).contains("no recibió las credenciales"));
+        for motivo in [8, 9, 10, 11] {
+            assert!(explicar_motivo(motivo).contains("autenticación Wi-Fi"));
+        }
+        assert!(explicar_motivo(17).contains("DHCP"));
+        assert!(explicar_motivo(53).contains(SSID));
     }
 }
